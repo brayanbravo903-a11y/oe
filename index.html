@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>La Bella y la Bestia — Shader</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #050406;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+    #err {
+      position: fixed;
+      inset: 16px;
+      color: #ffd6d6;
+      background: rgba(40, 8, 12, 0.88);
+      border: 1px solid rgba(255, 140, 140, 0.45);
+      border-radius: 12px;
+      padding: 14px;
+      font: 12px/1.4 monospace;
+      white-space: pre-wrap;
+      display: none;
+      z-index: 20;
+    }
+    #hud {
+      position: fixed;
+      right: 14px;
+      bottom: 14px;
+      z-index: 10;
+      display: flex;
+      gap: 8px;
+    }
+    button {
+      background: rgba(20, 14, 18, 0.82);
+      color: #f6dfc4;
+      border: 1px solid rgba(212, 168, 92, 0.5);
+      border-radius: 999px;
+      padding: 8px 14px;
+      font: 500 12px/1 system-ui, sans-serif;
+      cursor: pointer;
+      backdrop-filter: blur(6px);
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gl"></canvas>
+  <div id="err"></div>
+  <div id="hud">
+    <button id="toggleAscii" type="button">ASCII: ON</button>
+    <button id="replay" type="button">Reiniciar</button>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("gl");
+    const errBox = document.getElementById("err");
+    const gl = canvas.getContext("webgl2", { antialias: false, preserveDrawingBuffer: false });
+
+    function showError(msg) {
+      errBox.style.display = "block";
+      errBox.textContent = msg;
+    }
+
+    if (!gl) {
+      showError("Tu navegador no soporta WebGL2.");
+      throw new Error("WebGL2 no disponible");
+    }
+
+    const vsSource = `#version 300 es
+      in vec2 aPos;
+      void main() {
+        gl_Position = vec4(aPos, 0.0, 1.0);
+      }
+    `;
+
+    const fsSource = `#version 300 es
+      precision highp float;
+      out vec4 fragColor;
+
+      uniform vec2 uRes;
+      uniform float uTime;
+      uniform float uAscii;
+      uniform vec2 uDrag;
+
+      struct Hit {
+        float d;
+        int mat;
+      };
+
+      float hash21(vec2 p) {
+        p = fract(p * vec2(234.34, 435.345));
+        p += dot(p, p + 34.23);
+        return fract(p.x * p.y);
+      }
+
+      float noise(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i);
+        float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0));
+        float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+
+      mat2 rot(float a) {
+        float c = cos(a), s = sin(a);
+        return mat2(c, -s, s, c);
+      }
+
+      float sdBox(vec3 p, vec3 b) {
+        vec3 q = abs(p) - b;
+        return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+      }
+
+      float sdCyl(vec3 p, float r, float h) {
+        vec2 d = abs(vec2(length(p.xz), p.y)) - vec2(r, h);
+        return min(max(d.x, d.y), 0.0) + length(max(d, 0.0));
+      }
+
+      Hit opU(Hit a, Hit b) {
+        if (a.d < b.d) {
+          return a;
+        }
+        return b;
+      }
+
+      float roseSDF(vec3 p, float grow) {
+        float g = max(grow, 0.05);
+        vec3 q = p / g;
+        float r = length(q.xz);
+        float ang = atan(q.z, q.x);
+        float spiral = sin(ang * 5.0 - q.y * 14.0 + r * 8.0);
+        float cup = abs(q.y - 0.18 * (1.0 - exp(-r * 6.0)) + spiral * 0.045);
+        float shell = max(r - (0.28 + 0.10 * sin(ang * 5.0 + q.y * 9.0)), -q.y - 0.05);
+        float d = max(shell, cup - 0.065) * g;
+        float bud = length(q - vec3(0.0, 0.12, 0.0)) - 0.11;
+        return min(d, bud * g);
+      }
+
+      Hit mapScene(vec3 p, float t) {
+        float stageBook = smoothstep(0.0, 1.4, t);
+        float stageBase = smoothstep(2.2, 3.6, t);
+        float stageRose = smoothstep(3.4, 5.6, t);
+        float stageCand = smoothstep(4.6, 6.2, t);
+        float stageDome = smoothstep(6.2, 8.2, t);
+
+        Hit h;
+        h.d = 1e5;
+        h.mat = 0;
+
+        if (stageBook > 0.001) {
+          vec3 bp = p - vec3(0.0, -0.78, 0.0);
+          float book = sdBox(bp, vec3(1.18, 0.19, 0.86));
+          float trim = abs(sdBox(bp, vec3(1.19, 0.05, 0.87))) - 0.02;
+          h = opU(h, Hit(book, 1));
+          h = opU(h, Hit(max(trim, book - 0.06), 2));
+        }
+
+        if (stageBase > 0.001) {
+          vec3 dp = p - vec3(0.0, -0.46, 0.0);
+          float disc = sdCyl(dp, max(0.05, 0.72 * stageBase), 0.14);
+          float rimTop = abs(length(dp.xz) - 0.70) - 0.035;
+          rimTop = max(rimTop, abs(dp.y - 0.11) - 0.03);
+          h = opU(h, Hit(disc, 3));
+          h = opU(h, Hit(rimTop, 2));
+        }
+
+        if (stageRose > 0.001) {
+          vec3 sp = p - vec3(0.0, -0.32, 0.0);
+          float sway = sin(t * 1.4) * 0.04 * clamp(sp.y, 0.0, 1.2);
+          sp.x -= sway;
+          float hStem = max(0.04, 0.92 * stageRose);
+          float stem = sdCyl(sp - vec3(0.0, hStem * 0.5, 0.0), 0.032, hStem * 0.5);
+          h = opU(h, Hit(stem, 4));
+
+          vec3 lp1 = sp - vec3(0.14, 0.34, 0.02);
+          lp1.xy *= rot(-0.65);
+          float leaf1 = sdBox(lp1, vec3(0.18, 0.015, 0.08));
+          vec3 lp2 = sp - vec3(-0.15, 0.52, -0.02);
+          lp2.xy *= rot(0.62);
+          float leaf2 = sdBox(lp2, vec3(0.19, 0.015, 0.08));
+          h = opU(h, Hit(min(leaf1, leaf2), 4));
+
+          vec3 rp = sp - vec3(0.0, 0.96, 0.0);
+          rp.xz *= rot(t * 0.35);
+          float rose = roseSDF(rp, stageRose);
+          h = opU(h, Hit(rose, 5));
+        }
+
+        if (stageCand > 0.001) {
+          for (int i = 0; i < 2; i++) {
+            float s = i == 0 ? -1.0 : 1.0;
+            vec3 cp = p - vec3(s * 1.12, -0.34, 0.08);
+            float holder = sdCyl(cp - vec3(0.0, -0.22, 0.0), 0.16, 0.06);
+            float wax = sdCyl(cp - vec3(0.0, 0.08 * stageCand, 0.0), 0.075, max(0.02, 0.28 * stageCand));
+            h = opU(h, Hit(holder, 2));
+            h = opU(h, Hit(wax, 6));
+          }
+        }
+
+        if (stageDome > 0.001) {
+          vec3 gp = p - vec3(0.0, 0.28, 0.0);
+          float dome = abs(length(gp / vec3(0.68, 0.86, 0.68)) - 1.0) * 0.68 - 0.018;
+          dome = max(dome, -gp.y - 0.60);
+          h = opU(h, Hit(dome, 7));
+        }
+
+        return h;
+      }
+
+      vec3 calcNormal(vec3 p, float t) {
+        vec2 e = vec2(0.002, 0.0);
+        return normalize(vec3(
+          mapScene(p + e.xyy, t).d - mapScene(p - e.xyy, t).d,
+          mapScene(p + e.yxy, t).d - mapScene(p - e.yxy, t).d,
+          mapScene(p + e.yyx, t).d - mapScene(p - e.yyx, t).d
+        ));
+      }
+
+      vec3 renderScene(vec2 uv, float t) {
+        vec3 ro = vec3(0.0, 0.06, 2.75);
+        ro.xz *= rot(uDrag.x * 1.6 + sin(t * 0.25) * 0.16);
+        ro.y += uDrag.y * 0.7;
+
+        vec3 target = vec3(0.0, -0.05, 0.0);
+        vec3 f = normalize(target - ro);
+        vec3 r = normalize(cross(vec3(0.0, 1.0, 0.0), f));
+        vec3 u = cross(f, r);
+        vec3 rd = normalize(f * 1.65 + r * uv.x + u * uv.y);
+
+        vec3 col = vec3(0.025, 0.018, 0.032);
+        float dist = 0.0;
+        Hit hit;
+        hit.d = 1e5;
+        hit.mat = 0;
+        float glassGlow = 0.0;
+
+        for (int i = 0; i < 84; i++) {
+          vec3 p = ro + rd * dist;
+          hit = mapScene(p, t);
+          if (hit.mat == 7) {
+            glassGlow += exp(-abs(hit.d) * 28.0) * 0.015;
+          }
+          if (hit.d < 0.0025 || dist > 9.0) break;
+          dist += hit.d * 0.82;
+        }
+
+        if (dist < 9.0 && hit.mat > 0) {
+          vec3 p = ro + rd * dist;
+          vec3 n = calcNormal(p, t);
+          vec3 lDir = normalize(vec3(1.2, 1.8, 2.2));
+          float diff = max(dot(n, lDir), 0.0);
+          float spec = pow(max(dot(reflect(-lDir, n), -rd), 0.0), 28.0);
+          float fres = pow(1.0 - max(dot(n, -rd), 0.0), 3.2);
+
+          float texGrain = noise(p.xy * 45.0 + p.z * 32.0);
+          vec3 baseCol = vec3(0.0);
+
+          if (hit.mat == 1) {
+            baseCol = mix(vec3(0.28, 0.03, 0.07), vec3(0.55, 0.08, 0.12), texGrain);
+          } else if (hit.mat == 2) {
+            baseCol = mix(vec3(0.62, 0.42, 0.12), vec3(1.0, 0.82, 0.38), texGrain);
+          } else if (hit.mat == 3) {
+            baseCol = mix(vec3(0.16, 0.09, 0.06), vec3(0.32, 0.19, 0.12), texGrain);
+          } else if (hit.mat == 4) {
+            baseCol = mix(vec3(0.10, 0.28, 0.12), vec3(0.24, 0.52, 0.24), texGrain);
+          } else if (hit.mat == 5) {
+            float petalBand = 0.5 + 0.5 * sin(p.y * 28.0 + p.x * 16.0);
+            baseCol = mix(vec3(0.46, 0.03, 0.08), vec3(0.96, 0.12, 0.20), petalBand * 0.7 + texGrain * 0.3);
+          } else if (hit.mat == 6) {
+            baseCol = vec3(0.95, 0.84, 0.66);
+          } else if (hit.mat == 7) {
+            baseCol = vec3(0.75, 0.84, 0.98) * fres * 1.4;
+          }
+
+          col = baseCol * (0.30 + 0.95 * diff) + vec3(1.0, 0.86, 0.62) * spec * 0.55;
+        }
+
+        float candleStage = smoothstep(5.2, 6.4, t);
+        if (candleStage > 0.01) {
+          for (int i = 0; i < 2; i++) {
+            float s = i == 0 ? -1.0 : 1.0;
+            vec3 flamePos = vec3(s * 1.12, -0.02 + sin(t * 9.0 + s) * 0.015, 0.08);
+            vec2 sp = flamePos.xy - (ro.xy + rd.xy * 2.55);
+            float d = length(sp * vec2(1.6, 0.75));
+            float glow = exp(-d * 18.0) * candleStage;
+            col += vec3(1.0, 0.68, 0.24) * glow * 1.5;
+          }
+        }
+
+        for (int i = 0; i < 10; i++) {
+          float fi = float(i);
+          float fall = fract(t * 0.12 + fi * 0.17);
+          vec2 pPos = vec2(sin(fi * 4.2 + t * 0.7) * 0.55, mix(0.72, -0.42, fall));
+          float d = length((uv - pPos) * vec2(1.0, 1.4));
+          col += vec3(0.88, 0.12, 0.22) * exp(-d * 42.0) * smoothstep(6.8, 8.5, t);
+        }
+
+        col += vec3(0.78, 0.84, 1.0) * glassGlow;
+        col = col / (1.0 + col);
+        col = pow(max(col, 0.0), vec3(0.85));
+        return col;
+      }
+
+      void main() {
+        vec2 uv = (gl_FragCoord.xy - 0.5 * uRes) / min(uRes.x, uRes.y);
+        float t = mod(uTime, 14.5);
+
+        vec3 col = renderScene(uv, t);
+
+        if (uAscii > 0.5) {
+          float cell = max(7.0, floor(min(uRes.x, uRes.y) / 96.0));
+          vec2 gUv = fract(gl_FragCoord.xy / cell) - 0.5;
+          float lum = dot(col, vec3(0.299, 0.587, 0.114));
+          float glyph = smoothstep(0.45, 0.12, length(gUv * vec2(1.0, 1.35)));
+          float ring = smoothstep(0.18, 0.06, abs(length(gUv) - 0.22));
+          float mask = mix(glyph, max(glyph, ring), smoothstep(0.25, 0.75, lum));
+          vec3 asciiCol = col * (0.45 + 1.35 * mask) * smoothstep(0.01, 0.18, lum);
+          col = mix(col * 0.35, asciiCol, 0.90);
+        }
+
+        fragColor = vec4(col, 1.0);
+      }
+    `;
+
+    function compile(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        const info = gl.getShaderInfoLog(s);
+        showError("Error en shader:\n" + info);
+        throw new Error(info);
+      }
+      return s;
+    }
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSource));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSource));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      const info = gl.getProgramInfoLog(prog);
+      showError("Error al enlazar programa:\n" + info);
+      throw new Error(info);
+    }
+    gl.useProgram(prog);
+
+    const quad = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, -1,1, 1,-1, 1,1]), gl.STATIC_DRAW);
+    const aPos = gl.getAttribLocation(prog, "aPos");
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+    const uRes = gl.getUniformLocation(prog, "uRes");
+    const uTime = gl.getUniformLocation(prog, "uTime");
+    const uAscii = gl.getUniformLocation(prog, "uAscii");
+    const uDrag = gl.getUniformLocation(prog, "uDrag");
+
+    let asciiOn = true;
+    let startTime = performance.now();
+    let drag = [0, 0], dragging = false, lx = 0, ly = 0;
+
+    const btnAscii = document.getElementById("toggleAscii");
+    btnAscii.addEventListener("click", () => {
+      asciiOn = !asciiOn;
+      btnAscii.textContent = `ASCII: ${asciiOn ? "ON" : "OFF"}`;
+    });
+    document.getElementById("replay").addEventListener("click", () => {
+      startTime = performance.now();
+    });
+
+    canvas.addEventListener("pointerdown", e => { dragging = true; lx = e.clientX; ly = e.clientY; });
+    window.addEventListener("pointermove", e => {
+      if (!dragging) return;
+      drag[0] += (e.clientX - lx) * 0.006;
+      drag[1] += (e.clientY - ly) * 0.004;
+      lx = e.clientX; ly = e.clientY;
+    });
+    window.addEventListener("pointerup", () => { dragging = false; });
+
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
+      canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+      gl.viewport(0, 0, canvas.width, canvas.height);
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    function loop(now) {
+      gl.uniform2f(uRes, canvas.width, canvas.height);
+      gl.uniform1f(uTime, (now - startTime) * 0.001);
+      gl.uniform1f(uAscii, asciiOn ? 1.0 : 0.0);
+      gl.uniform2f(uDrag, drag[0], drag[1]);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
